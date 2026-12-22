@@ -21,6 +21,7 @@ from rapp_profile import bounded_int, canonical_object, exact_keys, hex64, parti
 
 CATALOG_KINDS = {"hive.object", "hive.godd-slice", "hive.reconciliation"}
 FORK_REASONS = {"stream-fork", "fork-ancestor"}
+WAITING_REASONS = {"unaccepted-ancestor", "blocked-ancestor"}
 
 
 class RegistryAuthority:
@@ -143,11 +144,13 @@ class HiveAcceptance:
         self._hive = H.rappid(hive_rappid, "Mother Hive")
         self._declaration = None
         self._chains = {}
+        self._verified = {}
         self._frames = {}
         self._ancestry = {}
         self._accepted = {}
         self._settled = set()
         self._pending = {}
+        self._waiting = set()
         self._retained = {}
         self._stream_heads = {}
         self._forks = {}
@@ -185,6 +188,16 @@ class HiveAcceptance:
                 "mother_head_frame_hash": self._head["frame_hash"],
                 "catalog_hash": particle_hash(self._catalog),
             }
+
+    def waiting(self) -> list[str]:
+        """Frames set aside only because an ancestor was not settled yet. Offer them again once it is.
+
+        A reminder, not a decision: `converged` does not cover these, they are in neither the catalog nor the
+        manifest, and the caller has to keep their bytes. The signed history names them, so restore() rebuilds this.
+        """
+        with self._lock:
+            require(not self._restore_failed, "restore: failed history recovery")
+            return sorted(self._waiting)
 
     def _authorized(self, frame: dict, purpose: str) -> bool:
         signer = R.parse_detached_jws(frame["sig"])[0]["kid"]
@@ -254,8 +267,9 @@ class HiveAcceptance:
         except (LookupError, OSError, ValueError) as error:
             raise ValueError("frame: missing ancestor or frame bytes") from error
         require(isinstance(records, (list, tuple)) and records, "frame: complete ancestry bytes are required")
-        chain, head = [], None
-        for raw in records:
+        chain = list(self._verified_prefix(records))
+        known, head = len(chain), chain[-1] if chain else None
+        for raw in records[known:]:
             require(isinstance(raw, bytes), "frame resolver must return bytes, not trusted summaries")
             frame = canonical_object(R._strict_json(raw), "frame")
             exact_keys(frame, R.FRAME_KEYS, "RAPP/1 frame")
@@ -280,19 +294,25 @@ class HiveAcceptance:
             if self._declaration is None and frame["kind"] == "hive.declaration":
                 self._declaration = copy.deepcopy(frame["payload"])
         require(head["frame_hash"] == frame_hash, "frame resolver returned a different wave address")
-        for index, frame in enumerate(chain):
+        for index, frame in enumerate(chain[known:], known):
             self._frames[frame["frame_hash"]] = frame
             self._chains[frame["frame_hash"]] = chain[:index + 1]
+            self._verified[records[index]] = (tuple(records[:index + 1]), chain[:index + 1])
         return chain
 
-    def _ancestors(self, frame_hash: str, visiting: frozenset[str] = frozenset()) -> set[str]:
-        require(frame_hash not in visiting, "frame: cyclic causal ancestry")
-        if frame_hash in self._ancestry:
-            return self._ancestry[frame_hash]
+    def _verified_prefix(self, records) -> list[dict]:
+        """The longest start of this history whose exact bytes, all of them, this gate has already verified."""
+        for length in range(len(records), 0, -1):
+            raw = records[length - 1]
+            found = self._verified.get(raw) if isinstance(raw, bytes) else None
+            if found is not None and found[0] == tuple(records[:length]):
+                return found[1]
+        return []
+
+    def _direct_ancestors(self, frame_hash: str) -> list[str]:
         chain = self._chain(frame_hash)
         frame = chain[-1]
         require(all(item["kind"] in CATALOG_KINDS for item in chain), "candidate: non-catalog stream ancestry")
-        dependencies = set()
         direct = [chain[-2]["frame_hash"]] if len(chain) > 1 else []
         for source in frame["payload"].get("source_frames", []):
             source_frame = self._chain(source["frame_hash"])[-1]
@@ -301,12 +321,29 @@ class HiveAcceptance:
             direct.append(source["frame_hash"])
         direct.extend(frame["payload"].get("parents", []))
         for parent in direct:
-            ancestor = self._chain(parent)[-1]
-            require(ancestor["utc"] <= frame["utc"], "candidate: ancestor is later than descendant")
-            dependencies.add(parent)
-            dependencies.update(self._ancestors(parent, visiting | {frame_hash}))
-        self._ancestry[frame_hash] = dependencies
-        return dependencies
+            require(self._chain(parent)[-1]["utc"] <= frame["utc"], "candidate: ancestor is later than descendant")
+        return direct
+
+    def _ancestors(self, frame_hash: str) -> set[str]:
+        # A loop, not recursion: a history may be longer than the interpreter's call stack.
+        todo, opened = [frame_hash], {}
+        while todo:
+            value = todo[-1]
+            if value in self._ancestry:
+                todo.pop()
+                continue
+            if value not in opened:
+                opened[value] = self._direct_ancestors(value)
+                unknown = [parent for parent in opened[value] if parent not in self._ancestry]
+                require(not any(parent in opened for parent in unknown), "frame: cyclic causal ancestry")
+                todo.extend(unknown)
+                continue
+            dependencies = set(opened[value])
+            for parent in opened.pop(value):
+                dependencies.update(self._ancestry[parent])
+            self._ancestry[value] = dependencies
+            todo.pop()
+        return self._ancestry[frame_hash]
 
     def _candidate(self, candidate: dict) -> dict:
         chain = self._chain(candidate["frame_hash"])
@@ -546,6 +583,16 @@ class HiveAcceptance:
             self._catalogs[particle_hash(catalog)] = catalog
             self._pending = {item["frame_hash"]: valid[item["frame_hash"]]
                              for item in decisions if item["status"] == "conflict"}
+            recorded = {item["frame_hash"]: item["reason_code"] for item in payload["decisions"]}
+            for item in decisions:
+                value = item["frame_hash"]
+                # Without its bytes a frame reads as invalid here; the signed record still says that it was waiting.
+                if item["status"] == "quarantined" and (
+                        item["reason_code"] in WAITING_REASONS
+                        or item["reason_code"] == "invalid-candidate" and recorded[value] in WAITING_REASONS):
+                    self._waiting.add(value)
+                else:
+                    self._waiting.discard(value)
             evidence = {value for hashes in forks.values() for value in hashes}
             evidence.update(item["frame_hash"] for item in decisions if item["reason_code"] in FORK_REASONS)
             for value in evidence:
