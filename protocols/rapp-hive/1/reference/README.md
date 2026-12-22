@@ -46,3 +46,17 @@ does not change accepted state or latch a fault. Only successful serialized
 Mother acceptance does. Neither registry refresh nor ordinary reconciliation
 clears a known fork. Owner resolution/re-genesis is not implemented by this
 bounded gate; no reset API is provided.
+
+## Frames that wait
+
+A valid frame whose ancestor is in an unresolved conflict cannot be accepted yet, so it is quarantined with
+`blocked-ancestor` (or `unaccepted-ancestor` when the ancestor was not offered). Unlike a conflict, the profile does not
+make the next proposal carry it, and `converged` does not mean that it was accepted. A caller that forgets it loses that
+device's event without an error.
+
+`HiveAcceptance.waiting()` lists these frames. Keep their bytes, since the manifest does not cover them. Offer them again
+after the owner's reconciliation has been accepted, not in the same proposal: a frame that waits can share a key with the
+conflict, and then the reconciliation no longer names the complete component and is refused. A reunion is finished when
+nothing is pending **and** nothing is waiting.
+
+This is a reminder for the caller, not part of the wire contract: no payload, decision or hash changes.

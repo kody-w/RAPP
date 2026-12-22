@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import random
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -786,6 +787,120 @@ class AuthenticatedVectors(unittest.TestCase):
         payload["resolutions"][0]["frame_hashes"].pop()
         with self.assertRaisesRegex(ValueError, "complete parent sets"):
             gate.accept_convergence(estate.convergence(gate, payload)["frame_hash"])
+
+    def test_long_absence_is_verified_once_and_not_refused(self):
+        estate, frames = Estate(), []
+        for number in range(1100):  # more than the interpreter's default call depth
+            frames.append(estate.object("bob", 20 + number, ["bob/log"], stream=estate.stream("bob", "away"),
+                                        previous=frames[-1] if frames else None))
+        gate, verified = estate.gate(), []
+        verify = gate.registry.verify_signature
+        gate.registry.verify_signature = lambda *args: verified.append(1) or verify(*args)
+        self.assertEqual(len(gate._ancestors(frames[-1]["frame_hash"])), 1099)
+        for frame in frames:
+            gate._chain(frame["frame_hash"])
+        self.assertEqual(len(verified), 1100)
+
+    def test_growing_history_is_verified_once_and_a_changed_prefix_again(self):
+        estate = Estate()
+        second = estate.object("alice", 20, ["alice/key"], previous=estate.a)
+        gate = estate.gate()
+        gate._chain(estate.a["frame_hash"])
+        forged = json.loads(estate.chains[second["frame_hash"]][0])
+        forged["payload"]["world_id"] = "another-world"
+        intact = estate.chains[second["frame_hash"]]
+        estate.chains[second["frame_hash"]] = [octets(forged), intact[1]]
+        with self.assertRaises(ValueError):
+            gate._chain(second["frame_hash"])
+        estate.chains[second["frame_hash"]] = intact
+        self.assertEqual(gate._chain(second["frame_hash"])[-1], second)
+
+    def test_valid_frame_behind_a_conflict_is_remembered_until_settled(self):
+        estate = Estate(conflict=True)
+        diary = estate.object("alice", 20, ["alice/diary"], previous=estate.a)
+        gate = estate.gate()
+        partial = estate.commit(gate, estate.proposal(gate, estate.a, estate.b, diary))
+        self.assertEqual(gate.waiting(), [diary["frame_hash"]])
+        resolver = estate.reconcile([estate.a, estate.b], seconds=120, base=partial)
+        # The waiting frame's bytes are gone when the history is restored; the signed record still names it.
+        kept = estate.chains.pop(diary["frame_hash"])
+        gate = estate.gate()
+        gate.restore(partial["frame_hash"])
+        self.assertEqual(gate.waiting(), [diary["frame_hash"]])
+        estate.chains[diary["frame_hash"]] = kept
+        gate = estate.gate()
+        gate.restore(partial["frame_hash"])
+        settled = estate.proposal(gate, estate.a, estate.b, resolver, seconds=150)
+        estate.commit(gate, settled)
+        self.assertEqual((settled["status"], gate.waiting()), ("converged", [diary["frame_hash"]]))
+        estate.commit(gate, estate.proposal(gate, diary, seconds=160))
+        self.assertEqual(gate.waiting(), [])
+        self.assertIn(diary["frame_hash"], {item["frame_hash"] for item in gate.catalog["frames"]})
+
+    def test_forged_frame_is_not_remembered_as_waiting(self):
+        estate = Estate(conflict=True)
+        unsigned = estate.object("carol", 25, ["carol/key"], signed=False)
+        gate = estate.gate()
+        estate.commit(gate, estate.proposal(gate, estate.a, estate.b, unsigned))
+        self.assertEqual(gate.waiting(), [])
+
+    def test_every_event_of_a_random_reunion_gets_home(self):
+        for seed in range(8, 14):
+            with self.subTest(seed=seed):
+                rng, estate, last, frames = random.Random(seed), Estate(), {}, []
+                devices = [("alice", "one"), ("bob", "two"), ("carol", "three"), ("bob", "four")]
+                for number in range(12):
+                    device = rng.choice(devices)
+                    frame = estate.object(
+                        device[0], 20 + number, [f"key/{key}" for key in rng.sample(range(4), rng.choice([1, 1, 2]))],
+                        previous=last.get(device), stream=estate.stream(*device),
+                        sources=rng.sample(frames, min(len(frames), rng.choice([0, 0, 1]))),
+                    )
+                    last[device] = frame
+                    frames.append(frame)
+                known = {frame["frame_hash"]: frame for frame in frames}
+                todo, gate, resolvers = frames[:], estate.gate(), 0
+                for turn in range(40):
+                    count = rng.randint(1, 5)
+                    fresh, todo = todo[:count], todo[count:]
+                    offer = {frame["frame_hash"] for frame in fresh} | set(gate._pending) | set(gate.waiting())
+                    if not offer:
+                        break
+                    if gate._pending and not fresh:
+                        head = gate.head
+                        # The owner's decision goes first, the frames waiting for it in the next proposal.
+                        offer = set(gate._pending)
+                        for group in gate._components({**gate._active(), **gate._pending}):
+                            resolver = estate.reconcile([known[value] for value in group], seconds=100 + 2 * turn, base=head,
+                                                        stream=estate.stream("alice", f"resolver-{resolvers}"))
+                            resolvers += 1
+                            known[resolver["frame_hash"]] = resolver
+                            offer.add(resolver["frame_hash"])
+                        gate = estate.gate()
+                        gate.restore(head["frame_hash"])
+                    estate.commit(gate, estate.proposal(gate, *[known[value] for value in offer], seconds=101 + 2 * turn))
+                self.assertEqual((gate._pending, gate.waiting()), ({}, []))
+                accepted = {item["frame_hash"] for item in gate.catalog["frames"]}
+                for frame in frames:
+                    value = frame["frame_hash"]
+                    self.assertTrue(value in accepted or any(value in gate._ancestors(other) for other in accepted),
+                                    "an event was neither accepted nor answered by an owner decision")
+
+    def test_decision_offered_together_with_waiting_frames_is_refused_and_works_alone(self):
+        estate = Estate(conflict=True)
+        diary = estate.object("alice", 20, ["alice/diary"], previous=estate.a)
+        later = estate.object("alice", 21, ["shared/key"], previous=diary)
+        gate = estate.gate()
+        partial = estate.commit(gate, estate.proposal(gate, estate.a, estate.b, diary, later))
+        self.assertEqual(gate.waiting(), sorted([diary["frame_hash"], later["frame_hash"]]))
+        resolver = estate.reconcile([estate.a, estate.b], seconds=120, base=partial)
+        gate = estate.gate()
+        gate.restore(partial["frame_hash"])
+        together = estate.proposal(gate, estate.a, estate.b, diary, later, resolver, seconds=150)
+        self.assertEqual(decision_map(together)[resolver["frame_hash"]], "quarantined")
+        estate.commit(gate, estate.proposal(gate, estate.a, estate.b, resolver, seconds=150))
+        after = estate.proposal(gate, diary, later, seconds=160)
+        self.assertEqual(decision_map(after)[diary["frame_hash"]], "accepted")
 
     def test_causally_intermediate_conflicting_parent_cannot_be_omitted(self):
         for complete in (False, True):
